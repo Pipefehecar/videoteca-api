@@ -32,7 +32,7 @@ if len(APP_KEY) < 16:
     raise RuntimeError("APP_KEY debe tener al menos 16 caracteres")
 # En orden de preferencia: si uno está saturado o sin cuota, se prueba el siguiente.
 MODELOS = os.getenv(
-    "GEMINI_MODELS", "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite"
+    "GEMINI_MODELS", "gemini-3.6-flash,gemini-3.8-flash,gemini-3.5-flash-lite"
 ).split(",")
 # La URL del MCP lleva su propio secreto, derivado de APP_KEY sin revelarla.
 MCP_TOKEN = hashlib.sha256(f"mcp:{APP_KEY}".encode()).hexdigest()[:40]
@@ -152,12 +152,14 @@ def preguntar_gemini(partes: list[dict]) -> dict:
                         "mime_type": "application/json",
                         "schema": ESQUEMA_IA,
                     },
-                    timeout=600,
+                    timeout=240,
                 )
             except Exception as e:
-                if getattr(e, "status_code", None) not in (404, 429, 500, 502, 503, 504):
+                codigo = getattr(e, "status_code", None)
+                sin_respuesta = "Timeout" in type(e).__name__ or "Connection" in type(e).__name__
+                if codigo not in (404, 429, 500, 502, 503, 504) and not sin_respuesta:
                     raise
-                log.warning("%s no disponible (%s)", modelo, e.status_code)
+                log.warning("%s no disponible (%s)", modelo, codigo or type(e).__name__)
                 ultimo = e
                 continue
             if respuesta.status != "completed":
