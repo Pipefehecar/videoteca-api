@@ -9,6 +9,7 @@ import re
 import secrets
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -29,7 +30,10 @@ log = logging.getLogger("uvicorn.error")
 APP_KEY = os.environ["APP_KEY"]
 if len(APP_KEY) < 16:
     raise RuntimeError("APP_KEY debe tener al menos 16 caracteres")
-MODELO = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+# En orden de preferencia: si uno está saturado o sin cuota, se prueba el siguiente.
+MODELOS = os.getenv(
+    "GEMINI_MODELS", "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite"
+).split(",")
 # La URL del MCP lleva su propio secreto, derivado de APP_KEY sin revelarla.
 MCP_TOKEN = hashlib.sha256(f"mcp:{APP_KEY}".encode()).hexdigest()[:40]
 
@@ -132,17 +136,34 @@ PROMPT_TEXTO = REGLAS + "Deja segmentos vacío. Transcripción:\n\n"
 def preguntar_gemini(partes: list[dict]) -> dict:
     from google import genai
 
-    cliente = genai.Client()  # en variable: si se libera, cierra la conexión
-    respuesta = cliente.interactions.create(
-        model=MODELO,
-        input=partes,
-        store=False,
-        response_format={"type": "text", "mime_type": "application/json", "schema": ESQUEMA_IA},
-        timeout=600,
-    )
-    if respuesta.status != "completed":
-        raise RuntimeError(f"Gemini no terminó la respuesta ({respuesta.status})")
-    return json.loads(respuesta.output_text)
+    # Sin reintentos del SDK: insistir minutos con un modelo saturado bloquea la cola.
+    cliente = genai.Client(http_options={"retry_options": {"attempts": 1}})
+    for vuelta in range(3):
+        if vuelta:
+            time.sleep(20)
+        for modelo in MODELOS:
+            try:
+                respuesta = cliente.interactions.create(
+                    model=modelo.strip(),
+                    input=partes,
+                    store=False,
+                    response_format={
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": ESQUEMA_IA,
+                    },
+                    timeout=600,
+                )
+            except Exception as e:
+                if getattr(e, "status_code", None) not in (404, 429, 500, 502, 503, 504):
+                    raise
+                log.warning("%s no disponible (%s)", modelo, e.status_code)
+                ultimo = e
+                continue
+            if respuesta.status != "completed":
+                raise RuntimeError(f"Gemini no terminó la respuesta ({respuesta.status})")
+            return json.loads(respuesta.output_text)
+    raise ultimo
 
 
 def a_segundos(marca: str) -> int:
@@ -177,7 +198,12 @@ def subtitulos_youtube(url: str) -> list[tuple[int, str]] | None:
 def extraer_youtube(url: str) -> dict:
     if bloques := subtitulos_youtube(url):
         texto = "\n".join(t for _, t in bloques)
-        ia = preguntar_gemini([{"type": "text", "text": PROMPT_TEXTO + texto}])
+        try:
+            ia = preguntar_gemini([{"type": "text", "text": PROMPT_TEXTO + texto}])
+        except Exception:
+            # La transcripción es lo importante: se guarda aunque no haya resumen.
+            log.exception("Sin resumen para %s", url)
+            ia = {"resumen": None, "temas": []}
         return ia | {"segmentos": bloques, "origen": "subtitulos"}
 
     ia = preguntar_gemini([
