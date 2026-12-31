@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: videoteca
+    runtime: python
+    plan: free
+    region: virginia  # misma zona que la base en Neon (us-east-1)
+    buildCommand: pip install -r requirements.txt
+    # Sin registro de accesos: la URL del MCP contiene un secreto.
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT --no-access-log
+    healthCheckPath: /salud
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.5
+      - key: APP_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
