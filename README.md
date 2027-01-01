@@ -1,6 +1,6 @@
 # Videoteca
 
-Recibe enlaces de YouTube y TikTok, guarda la transcripción en Postgres y la expone a Claude por MCP.
+Recibe enlaces de YouTube, TikTok e Instagram, guarda la transcripción en Postgres y la expone a Claude por MCP.
 
 ```
 POST /videos  ->  cola  ->  subtítulos o Gemini  ->  Postgres  <-  MCP  <-  Claude

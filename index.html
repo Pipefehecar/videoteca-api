@@ -20,7 +20,7 @@
 <h1>Videoteca</h1>
 <form id="form">
   <label>Clave (APP_KEY) <input id="clave" type="password" autocomplete="current-password" required></label>
-  <label>Enlace de YouTube o TikTok <input id="url" type="url" inputmode="url"></label>
+  <label>Enlace de YouTube, TikTok o Instagram <input id="url" type="url" inputmode="url"></label>
   <button>Guardar video</button>
 </form>
 <button class="secundario" id="ver" type="button">Ver mis videos</button>
@@ -49,7 +49,7 @@ async function cargar() {
   $("lista").replaceChildren(...videos.map(v => {
     const a = document.createElement("article");
     const enlace = document.createElement("a");
-    // El servidor solo guarda enlaces https de YouTube y TikTok.
+    // El servidor solo guarda enlaces https de YouTube, TikTok e Instagram.
     enlace.href = v.url; enlace.textContent = v.titulo || v.url;
     const estado = document.createElement("p");
     estado.textContent = v.error ? `Error: ${v.error}` : v.estado;
