@@ -25,4 +25,7 @@ curl -X POST https://TU-SERVICIO.onrender.com/videos \
   -d '{"url": "https://www.youtube.com/watch?v=ID"}'
 ```
 
-También: `GET /videos`, `GET /videos/{id}`, `GET /buscar?q=palabras`.
+También: `GET /videos`, `GET /videos/{id}`, `GET /buscar?q=palabras`, `GET` y `POST /categorias`,
+`PATCH /videos/{id}` con `{"categoria": "GTA"}`.
+
+Los videos nuevos se clasifican solos entre las categorías existentes, salvo que indiques una.

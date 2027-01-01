@@ -17,8 +17,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -49,6 +50,12 @@ db = ConnectionPool(
 cola = ThreadPoolExecutor(max_workers=1)
 
 ESQUEMA = """
+CREATE TABLE IF NOT EXISTS categorias (
+    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    nombre      text NOT NULL,
+    descripcion text NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS categorias_nombre ON categorias (lower(nombre));
 CREATE TABLE IF NOT EXISTS videos (
     id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     url         text NOT NULL UNIQUE,
@@ -62,6 +69,8 @@ CREATE TABLE IF NOT EXISTS videos (
     error       text,
     creado      timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE videos ADD COLUMN IF NOT EXISTS
+    categoria_id bigint REFERENCES categorias(id) ON DELETE SET NULL;
 CREATE TABLE IF NOT EXISTS fragmentos (
     id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     video_id  bigint NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
@@ -75,6 +84,10 @@ CREATE INDEX IF NOT EXISTS fragmentos_video ON fragmentos (video_id);
 """
 
 
+class DatoInvalido(ToolError, ValueError):
+    """Error del usuario: su mensaje se muestra tal cual en la API y en el MCP."""
+
+
 # ---------- URLs ----------
 
 def normalizar(url: str) -> tuple[str, str]:
@@ -82,7 +95,7 @@ def normalizar(url: str) -> tuple[str, str]:
     partes = urlsplit(url.strip())
     host = (partes.hostname or "").removeprefix("www.").removeprefix("m.")
     if partes.scheme not in ("http", "https"):
-        raise ValueError("La URL debe empezar por https://")
+        raise DatoInvalido("La URL debe empezar por https://")
 
     if host in ("youtube.com", "music.youtube.com", "youtu.be"):
         if host == "youtu.be":
@@ -92,12 +105,12 @@ def normalizar(url: str) -> tuple[str, str]:
         else:
             video_id = parse_qs(partes.query).get("v", [""])[0]
         if not re.fullmatch(r"[\w-]{11}", video_id):
-            raise ValueError("No reconozco ese enlace de YouTube como un video")
+            raise DatoInvalido("No reconozco ese enlace de YouTube como un video")
         return f"https://www.youtube.com/watch?v={video_id}", "youtube"
 
     if host == "tiktok.com" or host.endswith(".tiktok.com"):
         if not partes.path.strip("/"):
-            raise ValueError("Falta el video en el enlace de TikTok")
+            raise DatoInvalido("Falta el video en el enlace de TikTok")
         return f"https://{partes.hostname}{partes.path.rstrip('/')}", "tiktok"
 
     if host == "instagram.com":
@@ -106,9 +119,9 @@ def normalizar(url: str) -> tuple[str, str]:
             if not partes.path.startswith("/share/"):
                 return f"https://www.instagram.com/reel/{m[1]}", "instagram"
             return f"https://www.instagram.com{partes.path.rstrip('/')}", "instagram"
-        raise ValueError("No reconozco ese enlace de Instagram como un reel")
+        raise DatoInvalido("No reconozco ese enlace de Instagram como un reel")
 
-    raise ValueError("Solo acepto enlaces de YouTube, TikTok e Instagram")
+    raise DatoInvalido("Solo acepto enlaces de YouTube, TikTok e Instagram")
 
 
 # ---------- Extracción ----------
@@ -118,6 +131,7 @@ ESQUEMA_IA = {
     "properties": {
         "resumen": {"type": "string"},
         "temas": {"type": "array", "items": {"type": "string"}},
+        "categoria": {"type": "string"},
         "segmentos": {
             "type": "array",
             "items": {
@@ -127,7 +141,7 @@ ESQUEMA_IA = {
             },
         },
     },
-    "required": ["resumen", "temas", "segmentos"],
+    "required": ["resumen", "temas", "categoria", "segmentos"],
 }
 REGLAS = (
     "Escribe en español un resumen de 2 a 4 frases y de 3 a 8 temas cortos. "
@@ -141,8 +155,23 @@ PROMPT_VIDEO = REGLAS + (
 PROMPT_TEXTO = REGLAS + "Deja segmentos vacío. Transcripción:\n\n"
 
 
+def reglas_categoria() -> str:
+    categorias = listar_categorias()
+    if not categorias:
+        return "Deja categoria vacía."
+    opciones = "\n".join(
+        f"- {c['nombre']}: {c['descripcion']}".rstrip(": ") for c in categorias
+    )
+    return (
+        "En categoria, copia el nombre exacto de la que corresponda claramente al video, "
+        f"o déjala vacía si ninguna encaja:\n{opciones}"
+    )
+
+
 def preguntar_gemini(partes: list[dict]) -> dict:
     from google import genai
+
+    partes = [*partes, {"type": "text", "text": reglas_categoria()}]
 
     # Sin reintentos del SDK: insistir minutos con un modelo saturado bloquea la cola.
     cliente = genai.Client(http_options={"retry_options": {"attempts": 1}})
@@ -309,9 +338,13 @@ def procesar(video_id: int):
             )
             con.execute(
                 "UPDATE videos SET estado = 'listo', titulo = %s, autor = %s, resumen = %s,"
-                " temas = %s, origen = %s WHERE id = %s",
-                (datos.get("titulo"), datos.get("autor"), datos["resumen"],
-                 Jsonb(datos["temas"]), datos["origen"], video_id),
+                " temas = %s, origen = %s,"
+                # La categoría elegida a mano manda sobre la que sugiere la IA.
+                " categoria_id = coalesce(categoria_id,"
+                "   (SELECT id FROM categorias WHERE lower(nombre) = lower(%s)))"
+                " WHERE id = %s",
+                (datos.get("titulo"), datos.get("autor"), datos["resumen"], Jsonb(datos["temas"]),
+                 datos["origen"], datos.get("categoria", "").strip(), video_id),
             )
     except Exception as e:
         log.exception("Falló el video %s", video_id)
@@ -324,34 +357,86 @@ def procesar(video_id: int):
 
 # ---------- Datos ----------
 
-def encolar(url: str) -> dict:
+def listar_categorias() -> list[dict]:
+    with db.connection() as con:
+        return con.execute(
+            "SELECT c.id, c.nombre, c.descripcion, count(v.id) AS videos"
+            " FROM categorias c LEFT JOIN videos v ON v.categoria_id = c.id"
+            " GROUP BY c.id ORDER BY lower(c.nombre)"
+        ).fetchall()
+
+
+def crear_categoria(nombre: str, descripcion: str = "") -> dict:
+    nombre = " ".join(nombre.split())
+    if not 1 <= len(nombre) <= 60:
+        raise DatoInvalido("El nombre debe tener entre 1 y 60 caracteres")
+    with db.connection() as con:
+        nueva = con.execute(
+            "INSERT INTO categorias (nombre, descripcion) VALUES (%s, %s)"
+            " ON CONFLICT (lower(nombre)) DO NOTHING RETURNING id, nombre, descripcion",
+            (nombre, descripcion.strip()),
+        ).fetchone()
+    if nueva is None:
+        raise DatoInvalido(f"Ya existe la categoría {nombre}")
+    return nueva
+
+
+def id_categoria(nombre: str) -> int | None:
+    """Vacío significa sin categoría; un nombre desconocido es un error."""
+    nombre = " ".join(nombre.split())
+    if not nombre:
+        return None
+    categorias = listar_categorias()
+    for c in categorias:
+        if c["nombre"].lower() == nombre.lower():
+            return c["id"]
+    existentes = ", ".join(c["nombre"] for c in categorias) or "ninguna"
+    raise DatoInvalido(f"No existe la categoría {nombre}. Existentes: {existentes}")
+
+
+def asignar(video_ids: list[int], categoria: str) -> int:
+    with db.connection() as con:
+        return con.execute(
+            "UPDATE videos SET categoria_id = %s WHERE id = ANY(%s)",
+            (id_categoria(categoria), video_ids),
+        ).rowcount
+
+
+def encolar(url: str, categoria: str = "") -> dict:
     url, plataforma = normalizar(url)
+    categoria_id = id_categoria(categoria)
     with db.connection() as con:
         # Un video nuevo o que falló se procesa; uno ya guardado no se repite.
         nuevo = con.execute(
-            "INSERT INTO videos (url, plataforma) VALUES (%s, %s)"
-            " ON CONFLICT (url) DO UPDATE SET estado = 'pendiente'"
+            "INSERT INTO videos (url, plataforma, categoria_id) VALUES (%s, %s, %s)"
+            " ON CONFLICT (url) DO UPDATE SET estado = 'pendiente',"
+            " categoria_id = coalesce(excluded.categoria_id, videos.categoria_id)"
             " WHERE videos.estado = 'error' RETURNING id, estado",
-            (url, plataforma),
+            (url, plataforma, categoria_id),
         ).fetchone()
         if nuevo is None:
             return con.execute(
-                "SELECT id, estado, titulo FROM videos WHERE url = %s", (url,)
+                "UPDATE videos SET categoria_id = coalesce(%s, categoria_id)"
+                " WHERE url = %s RETURNING id, estado, titulo",
+                (categoria_id, url),
             ).fetchone()
     cola.submit(procesar, nuevo["id"])
     return nuevo
 
 
-def listar(limite: int = 50) -> list[dict]:
+def listar(limite: int = 50, categoria: str = "") -> list[dict]:
     with db.connection() as con:
         return con.execute(
-            "SELECT id, url, plataforma, estado, titulo, autor, resumen, temas, error,"
-            " creado::text FROM videos ORDER BY id DESC LIMIT %s",
-            (max(1, min(limite, 200)),),
+            "SELECT v.id, v.url, v.plataforma, v.estado, v.titulo, v.autor, c.nombre AS categoria,"
+            " v.resumen, v.temas, v.error, v.creado::text"
+            " FROM videos v LEFT JOIN categorias c ON c.id = v.categoria_id"
+            " WHERE %(c)s::bigint IS NULL OR v.categoria_id = %(c)s"
+            " ORDER BY v.id DESC LIMIT %(n)s",
+            {"c": id_categoria(categoria), "n": max(1, min(limite, 200))},
         ).fetchall()
 
 
-def buscar(consulta: str, limite: int = 8) -> list[dict]:
+def buscar(consulta: str, limite: int = 8, categoria: str = "") -> list[dict]:
     palabras = " or ".join(f'"{p}"' for p in re.findall(r"\w+", consulta))
     with db.connection() as con:
         return con.execute(
@@ -359,15 +444,18 @@ def buscar(consulta: str, limite: int = 8) -> list[dict]:
             " FROM fragmentos f JOIN videos v ON v.id = f.video_id,"
             " LATERAL (SELECT websearch_to_tsquery('spanish', %(q)s)"
             "          || websearch_to_tsquery('simple', %(q)s) AS q) c"
-            " WHERE f.busqueda @@ c.q ORDER BY ts_rank(f.busqueda, c.q) DESC LIMIT %(n)s",
-            {"q": palabras, "n": max(1, min(limite, 30))},
+            " WHERE f.busqueda @@ c.q AND (%(c)s::bigint IS NULL OR v.categoria_id = %(c)s)"
+            " ORDER BY ts_rank(f.busqueda, c.q) DESC LIMIT %(n)s",
+            {"q": palabras, "c": id_categoria(categoria), "n": max(1, min(limite, 30))},
         ).fetchall()
 
 
 def leer(video_id: int) -> dict | None:
     with db.connection() as con:
         video = con.execute(
-            "SELECT id, url, titulo, autor, estado, error, resumen, temas FROM videos WHERE id = %s",
+            "SELECT v.id, v.url, v.titulo, v.autor, c.nombre AS categoria, v.estado, v.error,"
+            " v.resumen, v.temas FROM videos v LEFT JOIN categorias c ON c.id = v.categoria_id"
+            " WHERE v.id = %s",
             (video_id,),
         ).fetchone()
         if video is None:
@@ -393,21 +481,42 @@ mcp = MCPServer(
 
 
 @mcp.tool()
-def agregar_video(url: str) -> dict:
-    """Guarda un video de YouTube, TikTok o Instagram. Tarda unos minutos; revisa el estado con listar_videos."""
-    return encolar(url)
+def agregar_video(url: str, categoria: str = "") -> dict:
+    """Guarda un video de YouTube, TikTok o Instagram. Tarda unos minutos; revisa el estado con
+    listar_videos. Sin categoria, se clasifica solo entre las existentes."""
+    return encolar(url, categoria)
 
 
 @mcp.tool()
-def buscar_en_videos(consulta: str, limite: int = 8) -> list[dict]:
-    """Busca palabras clave en las transcripciones. Si no hay resultados, prueba sinónimos."""
-    return buscar(consulta, limite)
+def buscar_en_videos(consulta: str, limite: int = 8, categoria: str = "") -> list[dict]:
+    """Busca palabras clave en las transcripciones, en todas las categorías o en una.
+    Si no hay resultados, prueba sinónimos."""
+    return buscar(consulta, limite, categoria)
 
 
 @mcp.tool()
-def listar_videos(limite: int = 50) -> list[dict]:
-    """Lista los videos más recientes con su estado, resumen y temas."""
-    return listar(limite)
+def listar_videos(limite: int = 50, categoria: str = "") -> list[dict]:
+    """Lista los videos más recientes con su estado, categoría, resumen y temas."""
+    return listar(limite, categoria)
+
+
+@mcp.tool(name="listar_categorias")
+def mcp_listar_categorias() -> list[dict]:
+    """Lista las categorías y cuántos videos tiene cada una."""
+    return listar_categorias()
+
+
+@mcp.tool(name="crear_categoria")
+def mcp_crear_categoria(nombre: str, descripcion: str = "") -> dict:
+    """Crea una categoría cuando el usuario la pida. La descripción ayuda a clasificar
+    automáticamente los videos nuevos."""
+    return crear_categoria(nombre, descripcion)
+
+
+@mcp.tool()
+def asignar_categoria(video_ids: list[int], categoria: str) -> dict:
+    """Cambia la categoría de uno o varios videos. Con categoria vacía, se la quita."""
+    return {"actualizados": asignar(video_ids, categoria)}
 
 
 @mcp.tool()
@@ -453,21 +562,50 @@ app = FastAPI(title="Videoteca", lifespan=ciclo)
 protegido = [Depends(con_clave)]
 
 
+@app.exception_handler(DatoInvalido)
+async def datos_invalidos(_: Request, e: DatoInvalido):
+    return JSONResponse({"detail": str(e)}, status_code=422)
+
+
 class NuevoVideo(BaseModel):
     url: str
+    categoria: str = ""
+
+
+class NuevaCategoria(BaseModel):
+    nombre: str
+    descripcion: str = ""
+
+
+class CambioVideo(BaseModel):
+    categoria: str
 
 
 @app.post("/videos", status_code=202, dependencies=protegido)
 def crear_video(video: NuevoVideo):
-    try:
-        return encolar(video.url)
-    except ValueError as e:
-        raise HTTPException(422, str(e)) from e
+    return encolar(video.url, video.categoria)
 
 
 @app.get("/videos", dependencies=protegido)
-def ver_videos(limite: int = 50):
-    return listar(limite)
+def ver_videos(limite: int = 50, categoria: str = ""):
+    return listar(limite, categoria)
+
+
+@app.patch("/videos/{video_id}", dependencies=protegido)
+def cambiar_video(video_id: int, cambio: CambioVideo):
+    if not asignar([video_id], cambio.categoria):
+        raise HTTPException(404, "No existe ese video")
+    return {"ok": True}
+
+
+@app.get("/categorias", dependencies=protegido)
+def ver_categorias():
+    return listar_categorias()
+
+
+@app.post("/categorias", status_code=201, dependencies=protegido)
+def nueva_categoria(categoria: NuevaCategoria):
+    return crear_categoria(categoria.nombre, categoria.descripcion)
 
 
 @app.get("/videos/{video_id}", dependencies=protegido)
@@ -478,8 +616,8 @@ def ver_video(video_id: int):
 
 
 @app.get("/buscar", dependencies=protegido)
-def ver_busqueda(q: str, limite: int = 8):
-    return buscar(q, limite)
+def ver_busqueda(q: str, limite: int = 8, categoria: str = ""):
+    return buscar(q, limite, categoria)
 
 
 @app.get("/conexion", dependencies=protegido)

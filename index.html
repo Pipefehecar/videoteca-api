@@ -8,7 +8,7 @@
   :root { color-scheme: light dark; }
   body { font: 16px/1.5 system-ui, sans-serif; max-width: 640px; margin: 0 auto; padding: 24px 16px; }
   form { display: grid; gap: 12px; }
-  input, button { font: inherit; padding: 12px; border: 1px solid #888; border-radius: 8px; width: 100%; box-sizing: border-box; }
+  input, button, select { font: inherit; padding: 12px; border: 1px solid #888; border-radius: 8px; width: 100%; box-sizing: border-box; }
   button { background: #1f5f4a; border-color: #1f5f4a; color: #fff; }
   button.secundario { background: none; color: inherit; border-color: #888; margin-top: 12px; }
   #aviso { min-height: 1.5em; overflow-wrap: anywhere; }
@@ -21,8 +21,10 @@
 <form id="form">
   <label>Clave (APP_KEY) <input id="clave" type="password" autocomplete="current-password" required></label>
   <label>Enlace de YouTube, TikTok o Instagram <input id="url" type="url" inputmode="url"></label>
+  <label>Categoría <select id="categoria"><option value="">Automática</option></select></label>
   <button>Guardar video</button>
 </form>
+<button class="secundario" id="nueva" type="button">Crear categoría</button>
 <button class="secundario" id="ver" type="button">Ver mis videos</button>
 <button class="secundario" id="conexion" type="button">Mostrar URL para Claude</button>
 <p id="aviso" role="status"></p>
@@ -44,8 +46,13 @@ const intentar = f => async e => {
   e.preventDefault();
   try { await f(); } catch (err) { $("aviso").textContent = err.message; }
 };
+const opcion = (valor, texto) => new Option(texto, valor);
 async function cargar() {
+  const categorias = (await api("/categorias")).map(c => c.nombre);
   const videos = await api("/videos");
+  const elegida = $("categoria").value;
+  $("categoria").replaceChildren(opcion("", "Automática"), ...categorias.map(c => opcion(c, c)));
+  $("categoria").value = categorias.includes(elegida) ? elegida : "";
   $("lista").replaceChildren(...videos.map(v => {
     const a = document.createElement("article");
     const enlace = document.createElement("a");
@@ -55,16 +62,29 @@ async function cargar() {
     estado.textContent = v.error ? `Error: ${v.error}` : v.estado;
     const resumen = document.createElement("p");
     resumen.textContent = v.resumen || "";
-    a.append(enlace, estado, resumen);
+    const cambiar = document.createElement("select");
+    cambiar.setAttribute("aria-label", "Categoría");
+    cambiar.append(opcion("", "Sin categoría"), ...categorias.map(c => opcion(c, c)));
+    cambiar.value = v.categoria || "";
+    cambiar.onchange = intentar(() => api(`/videos/${v.id}`, { method: "PATCH", body: JSON.stringify({ categoria: cambiar.value }) }));
+    a.append(enlace, estado, resumen, cambiar);
     return a;
   }));
   if (!videos.length) $("aviso").textContent = "Todavía no hay videos.";
 }
 $("form").onsubmit = intentar(async () => {
-  await api("/videos", { method: "POST", body: JSON.stringify({ url: $("url").value }) });
+  await api("/videos", { method: "POST", body: JSON.stringify({ url: $("url").value, categoria: $("categoria").value }) });
   $("url").value = "";
   await cargar();
 });
+$("nueva").onclick = intentar(async () => {
+  const nombre = prompt("Nombre de la categoría");
+  if (!nombre) return;
+  const descripcion = prompt("¿Qué videos van aquí? (opcional, ayuda a clasificar)") || "";
+  await api("/categorias", { method: "POST", body: JSON.stringify({ nombre, descripcion }) });
+  await cargar();
+});
+if ($("clave").value) cargar().catch(err => { $("aviso").textContent = err.message; });
 $("ver").onclick = intentar(cargar);
 $("conexion").onclick = intentar(async () => { $("aviso").textContent = (await api("/conexion")).mcp; });
 </script>
